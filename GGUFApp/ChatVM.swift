@@ -37,6 +37,9 @@ final class ChatVM: ObservableObject {
     private var deadUntil: [String: Date] = [:]
     /// 本轮轮询的起等时间
     private var pollStartedAt: Date?
+    /// 最近一次拿到有效正文（非空、非思考占位）的时刻；静默超时从这里重算，
+    /// 避免 35B 纯 CPU 首轮长 prefill（5 分钟左右不吐正文）被误判成丢单
+    private var lastTextAt: Date?
     /// 【v3】本轮是否已处理过音乐（每轮 send 重置，防 poll 重复触发）
     private var musicFired = false
     /// 【v3】本轮用户话里的音乐意图（send 时解析；手机据此自己点歌，不依赖电脑标记）
@@ -250,7 +253,8 @@ final class ChatVM: ObservableObject {
     private func startPolling(_ aiID: UUID) {
         pollTimer?.invalidate()
         pollFails = 0
-        pollStartedAt = Date()          // 起等时间，用于"电脑端静默丢消息"的超时兜底
+        pollStartedAt = Date()          // 起等时间，用于总时长硬上限兜底
+        lastTextAt = nil                // 静默计时基准：拿到有效正文后刷新
         musicFired = false
         pollTimer = Timer.scheduledTimer(withTimeInterval: 1.5, repeats: true) { [weak self] _ in
             self?.pollOnce(aiID)
@@ -278,30 +282,48 @@ final class ChatVM: ObservableObject {
             self.pollFails = 0
             let done = (obj["done"] as? Bool) ?? false
             let text = (obj["text"] as? String) ?? ""
+            // 后端 2026-12-01 起回 active（这一单是否还在跑/排队）；旧后端没有该字段，缺省 true。
+            let active = (obj["active"] as? Bool) ?? true
+            let placeholder = Self.isThinkingPlaceholder(text)
+            let effective = placeholder ? "" : text
             DispatchQueue.main.async {
                 guard let i = self.msgs.firstIndex(where: { $0.id == aiID }) else { return }
-                // 【2026-11-18 超时兜底】电脑端在"上一轮还没收尾"的瞬间会把新消息静默丢掉
-                // （gui.cpp: if (g_busy) return;），这条 id 永远不会 done，手机就卡在空泡里
-                // 一直转。等满 150 秒还没有一个字，就明确报错并放开输入框，别让人对着空泡干等。
-                if !done, self.msgs[i].text.isEmpty,
-                   let t0 = self.pollStartedAt, Date().timeIntervalSince(t0) > 150 {
+                let now = Date()
+                // 总时长硬上限：对齐后端看门狗（20 分钟），留余量取 18 分钟，超过就不再干等。
+                if !done, let t0 = self.pollStartedAt, now.timeIntervalSince(t0) > 1080 {
                     self.pollTimer?.invalidate()
-                    self.fail(aiID, "电脑端没接住这条（上一轮还没收尾时会被丢），划掉 App 重开再发一次")
+                    self.fail(aiID, "这一轮跑太久（超过 18 分钟），已停止等待，请重发")
                     return
                 }
-                if !text.isEmpty {
+                // 静默判死：只有后端明确"没在跑"（active=false）且长时间一个有效字都没有，才认定丢单。
+                // 后端在跑（active=true）时，35B 纯 CPU 首轮 prefill 可能 5 分钟不吐正文，
+                // 不能再按"空泡 150 秒"把正常慢答误判成没接住（2026-12-01 实测两轮被误杀）。
+                if !done && !active {
+                    let silentBase = self.lastTextAt ?? self.pollStartedAt
+                    if let b = silentBase, now.timeIntervalSince(b) > 150 {
+                        self.pollTimer?.invalidate()
+                        self.fail(aiID, "电脑端没接住这条（上一轮还没收尾时会被丢），划掉 App 重开再发一次")
+                        return
+                    }
+                }
+                if !effective.isEmpty {
+                    self.lastTextAt = now
                     // 电脑端老版本仍可能塞 [music:..] 标记：只负责把标记剥干净再显示，
                     // 播不播由用户这句话的意图决定（fireMusic），不再等电脑给钥匙。
-                    var t = text
+                    var t = effective
                     if let tag = MusicVM.parseMusicTag(t) { t = tag.cleaned }
                     if Self.looksLikeToolCall(t) { t = Self.toolCallHint }
                     self.msgs[i].text = t
                     self.fireMusic(replyText: t)
+                } else if placeholder && self.msgs[i].text.isEmpty {
+                    // 思考占位：先顶一句非空提示，避免界面一直空泡；不算有效正文、不计时、不朗读不放歌。
+                    self.msgs[i].text = text
                 }
                 if done {
                     self.pollTimer?.invalidate()
                     self.msgs[i].streaming = false
-                    // 兜底：万一文本帧没到（done 单独到），这里再试一次
+                    // 兜底：万一文本帧没到（done 单独到），这里再试一次；占位残留先清掉。
+                    if Self.isThinkingPlaceholder(self.msgs[i].text) { self.msgs[i].text = "" }
                     var finalText = self.msgs[i].text
                     if let tag = MusicVM.parseMusicTag(finalText) {
                         finalText = tag.cleaned
@@ -319,6 +341,12 @@ final class ChatVM: ObservableObject {
                 }
             }
         }.resume()
+    }
+
+    /// 后端 prefill 期回的"正在思考"占位：不是有效回答，不刷新静默计时、不朗读、不放歌。
+    static func isThinkingPlaceholder(_ s: String) -> Bool {
+        let t = s.trimmingCharacters(in: .whitespacesAndNewlines)
+        return t.hasPrefix("（正在思考") || t.hasPrefix("(正在思考")
     }
 
     /// 【v3】一轮里只处理一次音乐：要停就停，要放就让手机自己从曲库点一首。
